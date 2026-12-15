@@ -31,8 +31,10 @@ class Config:
     use_websocket: bool = True
 
     # --- Instrumen & timeframe ---
-    # VT Markets sering memakai suffix, mis. XAUUSD-STD / XAUUSD-ECN.
-    # Cek nama persis di Market Watch MT5 kamu, lalu set SYMBOL sesuai itu.
+    # Exness memakai suffix per tipe akun: Standard=XAUUSDm,
+    # Standard Cent=XAUUSDc, Pro/Raw Spread/Zero=XAUUSD (Raw/Zero
+    # kadang XAUUSDr/XAUUSDz). Cek nama persis di Market Watch MT5
+    # kamu, lalu set SYMBOL sesuai itu.
     symbol: str = "XAUUSD"
     timeframe_minutes: int = 3
 
@@ -76,6 +78,7 @@ class Config:
     max_daily_loss_percent: float = 3.0
     max_spread: float = 0.60        # dalam satuan harga (USD untuk XAUUSD), 0 = mati
     comment: str = "SmartTrendXAU"
+    expert_id: int = 9152026  # magic number, penanda posisi milik bot
 
     # --- Operasional ---
     poll_seconds: int = 20
@@ -129,6 +132,7 @@ class Config:
             max_daily_loss_percent=_float("MAX_DAILY_LOSS_PERCENT", 3.0),
             max_spread=_float("MAX_SPREAD", 0.60),
             comment=os.getenv("ORDER_COMMENT", "SmartTrendXAU"),
+            expert_id=_int("EXPERT_ID", 9152026),
             poll_seconds=_int("POLL_SECONDS", 20),
             history_days=_int("HISTORY_DAYS", 7),
             state_file=os.getenv("STATE_FILE", "state.json"),

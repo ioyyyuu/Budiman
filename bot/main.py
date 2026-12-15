@@ -1,11 +1,11 @@
-"""Bot XAUUSD TF 3M — SmartTrend Pro di Railway, eksekusi VT Markets (MT5).
+"""Bot XAUUSD TF 3M — SmartTrend Pro di Railway, eksekusi Exness (MT5).
 
 Alur:
 1. Ambil candle M1 dari bridge, resample ke M3, buang bucket belum tertutup.
 2. Evaluasi strategi pada candle tertutup terakhir (anti-repaint, sama
    seperti barstate.isconfirmed di Pine).
 3. Jika ada sinyal baru dan semua batas risiko lolos, kirim market order
-   dengan SL + TP (TP_TARGET) ke akun MT5 VT Markets lewat bridge.
+   dengan SL + TP (TP_TARGET) ke akun MT5 Exness lewat bridge.
 4. Health endpoint di PORT untuk Railway: GET /health dan /status.
 
 Default DRY_RUN=true: tidak ada order sungguhan sampai kamu mematikannya.

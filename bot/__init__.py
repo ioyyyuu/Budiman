@@ -1,1 +1,1 @@
-"""Bot trading XAUUSD SmartTrend Pro untuk Railway + VT Markets (MT5)."""
+"""Bot trading XAUUSD SmartTrend Pro untuk Railway + Exness (MT5)."""

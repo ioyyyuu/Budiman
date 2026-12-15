@@ -1,29 +1,28 @@
-# Bot XAUUSD TF 3M — SmartTrend Pro (Railway + VT Markets)
+# Bot XAUUSD TF 3M — SmartTrend Pro (Railway + Exness)
 
 Bot trading otomatis untuk **XAUUSD timeframe 3 menit**, port Python dari
 indikator open-source **SmartTrend Pro [WillyAlgoTrader] v1.1.0**
 (Pine Script v6, file aslinya ada di `pine/`). Bot jalan sebagai worker
-Python di **Railway** dan mengeksekusi order ke akun **MT5 VT Markets**.
+Python di **Railway** dan mengeksekusi order ke akun **MT5 Exness**.
 
 > ⚠️ **Default `DRY_RUN=true`** — bot hanya mencatat sinyal, tidak mengirim
 > order sungguhan. Uji di akun **demo** dulu minimal beberapa hari sebelum
 > mempertimbangkan akun live. Trading forex/gold berisiko kehilangan modal;
 > bot ini alat bantu eksekusi strategi, bukan jaminan profit.
 
-## Apakah VT Markets mendukung API WebSocket trading?
+## Apakah Exness mendukung API WebSocket trading?
 
-**Tidak untuk akun retail.** VT Markets tidak menyediakan REST/WebSocket
-trading publik. Jalur resminya:
+**Tidak untuk akun retail MT5.** Exness tidak menerbitkan API key
+REST/WebSocket untuk akun trading retail. Jalur resminya:
 
 | Jalur | Untuk siapa | Catatan |
 |---|---|---|
-| MT4/MT5 + Expert Advisor (EA) | Retail | EA jalan di terminal desktop / VPS Windows |
-| FIX API via **VT Connect** | Institusional / volume besar | Perlu persetujuan, bukan untuk akun retail biasa |
+| MT4/MT5 + Expert Advisor (EA) | Retail | EA jalan di terminal desktop / VPS (termasuk VPS Exness bila memenuhi syarat) |
 | Bridge pihak ketiga (REST/WebSocket ke MT5) | Retail yang mau bot di cloud | Bot ini memakai jalur ini |
 
 Karena bot harus jalan di Railway (Linux, tanpa terminal MT5), repo ini
 memakai bridge **[MetaTrader API](https://metatraderapi.net)**: kamu
-menghubungkan akun MT5 VT Markets di dashboard mereka, lalu bot memanggil
+menghubungkan akun MT5 Exness di dashboard mereka, lalu bot memanggil
 REST (`/PriceHistory`, `/OrderSend`, `/OpenedOrders`, …) dan WebSocket
 stream (`wss://api.metatraderapi.net/v1/stream`) dengan API key.
 Biaya bridge saat repo ini dibuat: ±€12/akun/bulan (cek harga terbaru di
@@ -73,9 +72,10 @@ Pengaman eksekusi:
    repo** → pilih repo ini. Railway membaca `railway.toml` + `Dockerfile`.
 2. Buka service → **Variables**, isi minimal:
    - `MTAPI_KEY` dan `MTAPI_ACCOUNT_ID` dari dashboard bridge
-   - `SYMBOL` — samakan dengan nama simbol di MT5 kamu. VT Markets sering
-     memakai suffix, mis. `XAUUSD-STD` atau `XAUUSD-ECN`. Kalau salah,
-     bot tidak akan dapat candle.
+   - `SYMBOL` — samakan dengan nama simbol di MT5 kamu. Di Exness nama
+     gold tergantung tipe akun: Standard `XAUUSDm`, Standard Cent
+     `XAUUSDc`, Pro/Raw Spread/Zero `XAUUSD` (Raw/Zero kadang
+     `XAUUSDr`/`XAUUSDz`). Kalau salah, bot tidak akan dapat candle.
    - Biarkan `DRY_RUN=true` untuk pengujian pertama.
 3. (Opsional, disarankan) Pasang **Volume** di service, mount ke `/data`,
    lalu set `STATE_FILE=/data/state.json` supaya state bot awet setelah
@@ -90,15 +90,27 @@ Pengaman eksekusi:
 Satu replika saja (`numReplicas = 1` di `railway.toml`) — dua instance
 akan berebut mengirim order yang sama.
 
-## Menyiapkan bridge + akun VT Markets
+## Menyiapkan bridge + akun Exness
 
-1. Buat akun **demo MT5** di VT Markets, catat nomor login, password,
-   dan nama server (mis. `VTMarkets-Demo` — cek persisnya di email/MT5).
-2. Daftar di metatraderapi.net, buat seat MT5 dengan data demo tersebut.
-3. Ambil **API key** dan **account id** dari dashboard mereka, masukkan ke
-   Railway Variables.
-4. Verifikasi nama simbol gold di Market Watch MT5 (`XAUUSD`, `XAUUSD-STD`,
-   atau `XAUUSD-ECN`) dan set `SYMBOL` sesuai itu.
+1. Buat akun **demo MT5** di Exness (Personal Area → My accounts → buka
+   akun demo; Exness menyebutnya akun *trial*). Catat nomor login,
+   password utama, dan nama server persisnya — demo berbentuk
+   `Exness-MT5Trial<N>`, live `Exness-MT5Real<N>`. Nama server juga ada
+   di detail akun di Personal Area dan email pembukaan akun. Pastikan
+   akunnya akun **MT5**, bukan akun khusus Exness Terminal/Trade app
+   (akun itu tidak bisa login ke MetaTrader).
+2. Daftar di metatraderapi.net, buat seat MT5 dengan data demo tersebut
+   (server + login + password utama, bukan password investor).
+3. Ambil **API key** (`mt5api_...`, ditampilkan sekali) dan **account
+   id** (UUID) dari dashboard mereka, masukkan ke Railway Variables.
+4. Verifikasi nama simbol gold di Market Watch MT5 sesuai tipe akun
+   (lihat tabel suffix di atas) dan set `SYMBOL` sesuai itu persis,
+   termasuk huruf suffix-nya.
+
+Catatan akun Standard Cent (`XAUUSDc`): saldo/equity ditampilkan dalam
+cent, jadi perhitungan `LOT_MODE=risk` dan batas rugi harian mengikuti
+satuan cent tersebut — uji ekstra hati-hati, atau pakai akun Standard
+biasa untuk bot ini.
 
 ## Jalan lokal & test
 

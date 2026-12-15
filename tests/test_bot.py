@@ -118,9 +118,9 @@ class TestBrokerParsing(unittest.TestCase):
 
     def test_parse_positions(self):
         payload = [
-            {"ticket": 123, "symbol": "XAUUSD-STD", "type": "Buy",
+            {"ticket": 123, "symbol": "XAUUSDm", "type": "Buy",
              "volume": 0.01, "comment": "SmartTrendXAU", "profit": 3.2},
-            {"ticket": 124, "symbol": "XAUUSD-STD", "type": 1,
+            {"ticket": 124, "symbol": "XAUUSDm", "type": 1,
              "volume": 0.02, "comment": "manual"},
             {"ticket": 125, "symbol": "EURUSD", "type": "BuyLimit", "volume": 0.01},
         ]
@@ -129,10 +129,32 @@ class TestBrokerParsing(unittest.TestCase):
         self.assertEqual(positions[0].side, "buy")
         self.assertEqual(positions[1].side, "sell")
 
+    def test_parse_candles_documented_shape(self):
+        # Bentuk asli /PriceHistory menurut dokumentasi bridge.
+        payload = [{"time": 1791796500, "openPrice": 2650.1, "highPrice": 2651.0,
+                    "lowPrice": 2649.8, "closePrice": 2650.7, "tickVolume": 42,
+                    "spread": 25, "volume": 0}]
+        candles = parse_candles(payload)
+        self.assertEqual(len(candles), 1)
+        self.assertEqual(candles[0].close, 2650.7)
+        self.assertEqual(candles[0].volume, 42)
+
+    def test_parse_positions_documented_shape(self):
+        # Order object asli: orderType 0=Buy, lots=lot, volume=lot x 10000.
+        payload = [{"ticket": 123456789, "symbol": "XAUUSDm", "orderType": 0,
+                    "lots": 0.01, "volume": 100, "comment": "SmartTrendXAU",
+                    "expertId": 9152026, "profit": 1.5, "state": 10009}]
+        positions = parse_positions(payload)
+        self.assertEqual(len(positions), 1)
+        self.assertEqual(positions[0].volume, 0.01)
+        self.assertEqual(positions[0].expert_id, 9152026)
+
     def test_order_succeeded(self):
         self.assertTrue(order_succeeded({"ticket": 1, "state": 10009}))
         self.assertFalse(order_succeeded({"state": 10004}))
         self.assertFalse(order_succeeded({}))
+        self.assertFalse(order_succeeded({"ticket": 1, "state": 0}))
+        self.assertFalse(order_succeeded({"ticket": 1}))
 
 
 if __name__ == "__main__":

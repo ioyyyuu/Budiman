@@ -1,10 +1,15 @@
 """Adapter broker lewat MetaTrader API (https://metatraderapi.net).
 
-Kenapa perlu bridge? VT Markets tidak menyediakan REST/WebSocket trading
-untuk akun retail. Jalur resminya MT4/MT5 (EA) dan FIX API institusional
-via VT Connect. Bridge pihak ketiga ini menghubungkan akun MT5 VT Markets
-kamu ke REST + WebSocket, sehingga bot Python di Railway bisa jalan tanpa
+Kenapa perlu bridge? Exness tidak menyediakan REST/WebSocket trading
+untuk akun retail MT5. Jalur resminya MT4/MT5 (EA di terminal desktop /
+VPS). Bridge pihak ketiga ini menghubungkan akun MT5 Exness kamu ke
+REST + WebSocket, sehingga bot Python di Railway bisa jalan tanpa
 terminal MT5 / VPS Windows.
+
+Catatan Exness: nama simbol gold tergantung tipe akun (Standard=
+XAUUSDm, Standard Cent=XAUUSDc, Pro/Raw Spread/Zero=XAUUSD, Raw/Zero
+kadang XAUUSDr/XAUUSDz) dan nama server berbentuk Exness-MT5Real<N>
+untuk live / Exness-MT5Trial<N> untuk demo. Keduanya harus persis.
 
 PERINGATAN: bridge meminta login + password utama MT5. Itu berarti pihak
 ketiga memegang kredensial trading kamu. Uji dulu di akun DEMO, baca
@@ -36,6 +41,7 @@ class Position:
     side: str        # "buy" | "sell"
     volume: float
     comment: str = ""
+    expert_id: int = 0
     profit: float = 0.0
 
 
@@ -82,10 +88,11 @@ def parse_candles(payload: Any) -> list[Candle]:
         try:
             candles.append(Candle(
                 time=ts,
-                open=float(_first(row, "open", "o")),
-                high=float(_first(row, "high", "h")),
-                low=float(_first(row, "low", "l")),
-                close=float(_first(row, "close", "c")),
+                # Bentuk asli /PriceHistory: openPrice/highPrice/lowPrice/closePrice
+                open=float(_first(row, "openPrice", "open", "o")),
+                high=float(_first(row, "highPrice", "high", "h")),
+                low=float(_first(row, "lowPrice", "low", "l")),
+                close=float(_first(row, "closePrice", "close", "c")),
                 volume=float(_first(row, "tickVolume", "volume", "tick_volume", "v", default=0) or 0),
             ))
         except (TypeError, ValueError):
@@ -119,12 +126,18 @@ def parse_positions(payload: Any) -> list[Position]:
             side = "sell"
         else:
             continue  # pending order / tipe tidak dikenal, bukan posisi market
+        # Order object bridge: lots = lot, volume = lot x 10000 (integer).
+        lots = _first(row, "lots", "lot")
+        if lots is None:
+            raw_vol = float(_first(row, "volume", default=0) or 0)
+            lots = raw_vol / 10000.0 if raw_vol >= 100 else raw_vol
         positions.append(Position(
             ticket=str(ticket),
             symbol=str(_first(row, "symbol", default="")),
             side=side,
-            volume=float(_first(row, "volume", "lots", "lot", default=0) or 0),
+            volume=float(lots or 0),
             comment=str(_first(row, "comment", default="") or ""),
+            expert_id=int(_first(row, "expertId", "magic", default=0) or 0),
             profit=float(_first(row, "profit", "pl", default=0) or 0),
         ))
     return positions
@@ -151,9 +164,9 @@ class MtApiBroker:
             "/PriceHistory",
             symbol=self.cfg.symbol,
             **{
-                "from": start.strftime("%Y-%m-%d"),
-                "to": (now + timedelta(days=1)).strftime("%Y-%m-%d"),
-                "timeFrame": 1,  # M1, di-resample ke TF target oleh bot
+                "from": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "to": (now + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "timeFrame": "M1",  # di-resample ke TF target oleh bot
             },
         )
         return parse_candles(payload)
@@ -180,7 +193,8 @@ class MtApiBroker:
     def bot_positions(self) -> list[Position]:
         return [
             p for p in self.positions()
-            if p.symbol == self.cfg.symbol and self.cfg.comment in p.comment
+            if p.symbol == self.cfg.symbol
+            and (p.expert_id == self.cfg.expert_id or self.cfg.comment in p.comment)
         ]
 
     # --- eksekusi ---
@@ -194,6 +208,7 @@ class MtApiBroker:
             stoploss=round(sl, 2),
             takeprofit=round(tp, 2),
             comment=self.cfg.comment,
+            expertId=self.cfg.expert_id,
             clientOrderId=client_order_id,
         )
         log.info("OrderSend %s %.2f lot -> %s", side, volume, payload)
@@ -211,6 +226,6 @@ def order_succeeded(payload: dict) -> bool:
     if not isinstance(data, dict):
         return False
     state = _first(data, "state", "retcode", "code")
-    if state is not None:
-        return str(state) in ("10009", "0", "DONE", "TRADE_RETCODE_DONE")
-    return bool(_first(data, "ticket", "orderId", "positionId"))
+    # HTTP 200 bukan berarti filled: hanya state 10009 yang sukses.
+    # state 0 / ticket tanpa state TIDAK boleh dianggap berhasil.
+    return str(state) == "10009"
