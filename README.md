@@ -108,9 +108,12 @@ akan berebut mengirim order yang sama.
    termasuk huruf suffix-nya.
 
 Catatan akun Standard Cent (`XAUUSDc`): saldo/equity ditampilkan dalam
-cent, jadi perhitungan `LOT_MODE=risk` dan batas rugi harian mengikuti
-satuan cent tersebut — uji ekstra hati-hati, atau pakai akun Standard
-biasa untuk bot ini.
+cent (USC) dan volume dalam cent lot — 1 cent lot gold = 1 oz =
+0.01 lot standar. Jadi `FIXED_LOT=1.00` di akun cent setara 0.01 lot
+standar, dan `MAX_LOT` diset 1.00 sebagai pengaman. `CONTRACT_SIZE`
+tetap 100: equity dalam USC membuat kerugian per cent lot saat SL
+kena = jarak SL (USD/oz) x 100 USC, sehingga mode `LOT_MODE=risk`
+tetap benar. Batas rugi harian berbasis % equity juga tetap valid.
 
 ## Jalan lokal & test
 
