@@ -1,0 +1,1286 @@
+"""Pure strategy logic for the XAUUSD Round-Number Liquidity Sweep -> VWAP
+Reversion Scalper.
+
+This is a line-by-line Python mirror of
+`XAUUSD-Round-Sweep-VWAP-FixedLot.mq5` (MQL5).  It has no network or
+trading side effects, so it can be unit-tested offline with synthetic
+candles (see test_strategy.py).
+
+MQL5 -> Python mapping
+-----------------------
+* iOpen/iHigh/iLow/iClose/iVolume(_Period, 1)  -> the last CLOSED bar,
+  i.e. ``bars[-1]`` in the list passed to :func:`evaluate_signal`.
+* iATR(_Period, 14)                            -> :func:`atr_wilder`
+  (Wilder's smoothing, same as MT5).
+* SessionVWAP()                                -> :func:`session_vwap`
+  (typical price weighted by tick volume, from day start, closed bars).
+* AvgVol()                                     -> mean volume of the 20
+  bars before the signal bar (MQL5 indexes 2..21).
+* ask - bid (price units)                   -> ``spread_usd``
+  computed by the caller from live bid/ask and the instrument's
+  point size (10 ** -point_digits).
+* TimeCurrent() hour                           -> ``hour`` passed in by
+  the caller (feed/server timezone, see README).
+* TradesToday() (magic-filtered deals)         -> ``trades_today``
+  counted by the caller from the deals history.
+* iBarShift(open_time) >= TimeStopBars         -> :func:`bars_since_open`.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+
+@dataclass
+class Candle:
+    """One closed M5 bar. ``time`` is the bar OPEN time (UTC-aware)."""
+
+    time: datetime
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float  # tick volume (MT5 iVolume / Exness candle volume)
+
+
+@dataclass
+class StrategyConfig:
+    round_step: float = 5.0
+    sweep_min: float = 0.30
+    sweep_max: float = 2.50
+    vol_mult: float = 1.6
+    vol_lookback: int = 20
+    wick_ratio: float = 0.5
+    atr_period: int = 14
+    atr_min: float = 0.80
+    atr_max: float = 4.00
+    min_rr: float = 1.2
+    sl_buffer: float = 0.20
+    tp_flat: float = 0.0  # >0: flat TP distance from entry (price units)
+    sl_flat: float = 0.0  # >0: flat SL distance from entry (price units)
+    require_vwap_side: bool = True  # BUY only below VWAP / SELL only above
+    require_sweep: bool = True  # False: plain hammer / shooting-star entry
+    use_atr_filter: bool = True  # False: ignore ATR range gate
+    time_stop_bars: int = 0  # 0 = no time stop (removed 2026-12-18)
+    start_hour: int = 9
+    end_hour: int = 20
+    fixed_lot: float = 0.5
+    max_spread_usd: float = 0.60  # spread cap in price units ($)
+    max_trades_day: int = 4
+    min_wick_usd: float = 0.0  # long wick (red BUY / green SELL) min $
+    align_tol_usd: float = 0.30  # body-edge alignment tolerance ($)
+    require_first_color: bool = True  # candle 1 same color as candle 2
+    doji_body_ratio: float = 0.10  # body <= ratio*range = thin doji
+    min_body_usd: float = 0.8  # each of candles 1-3 body must be >= this
+    # --- Agent Wyckoff+SMC (backtest agent_xau_backtest.py) ---
+    agent_range_bars: int = 100       # Wyckoff range lookback (prior bars)
+    agent_vol_mult: float = 1.2       # Wyckoff volume vs SMA20 (incl. bar)
+    agent_swing: int = 5              # SMC pivot swing length
+    agent_sl_atr_mult: float = 2.0    # SL = 2 x ATR14  (= 1R)
+    agent_tp_rr: float = 2.0          # TP = 2R
+    agent_smc_time_stop_bars: int = 48
+    agent_min_history_bars: int = 261  # backtest signals start at bar 260
+    # --- Agent SNR + VWAP stabil (backtest pair_custom_grid.py) ---
+    snr_swing: int = 8                # pivot bars each side, known +8 bars
+    snr_sl_atr_mult: float = 1.5      # SNR SL = 1.5 x ATR14 (= 1R)
+    snr_tp_rr: float = 1.5            # SNR TP = 1.5R
+    snr_time_stop_bars: int = 48
+    vwap_sl_atr_mult: float = 2.0     # VWAP SL = 2 x ATR14 (= 1R)
+    vwap_tp_rr: float = 3.0           # VWAP TP = 3R, no time stop
+    snr_vwap_min_history_bars: int = 261  # backtest signals start bar 260
+    # --- Agent EMA Cross + SMC stabil (restart_grid_2026-12-19.py) ---
+    ema_fast: int = 10
+    ema_slow: int = 20
+    ema_smc_atr_period: int = 12      # ATR length both scouts (user 2026-12-19)
+    ema_sl_atr_mult: float = 2.5      # EMA SL = 2.5 x ATR12 (= 1R)
+    ema_tp_rr: float = 1.5            # EMA TP = 1.5R, no time stop
+    ema_smc_swing: int = 5            # SMC pivot swing length
+    ema_smc_sl_atr_mult: float = 2.0  # SMC SL = 2 x ATR12 (= 1R)
+    ema_smc_tp_rr: float = 3.0        # SMC TP = 3R
+    ema_smc_time_stop_bars: int = 48
+    ema_smc_tp_offset_usd: float = 0.50  # TP moved $0.50 closer (=5 USC lot 0.10, user 2026-12-19)
+    ema_smc_min_history_bars: int = 261  # backtest signals start bar 260
+    # --- Fractal Drift scout3 gacor stabil (REBUILD, user 2026-12-19) ---
+    fractal_length: int = 30
+    fractal_dim_smooth: int = 5
+    fractal_drift_lb: int = 5
+    fractal_disp_w: float = 0.5
+    fractal_press_smooth: int = 10
+    fractal_base_thr: float = 0.4
+    fractal_protection: float = 0.5
+    fractal_impulse_atr: float = 1.25
+    fractal_atr_period: int = 14  # drift/disp normalisation (rebuild)
+    fractal_sl_atr_mult: float = 2.0   # Fractal SL = 2 x ATR12 (= 1R)
+    fractal_tp_rr: float = 2.0         # Fractal TP = 2R - $0.50 offset
+    fractal_time_stop_bars: int = 48
+
+
+@dataclass
+class Signal:
+    side: str  # "buy" | "sell"
+    entry_price: float  # ask for buy, bid for sell
+    sl: float
+    tp: float
+    risk: float
+    level: float  # round level that was swept
+    sweep_depth: float
+    vwap: float
+    atr: float
+    scout: str = "alignment"  # alignment | wyckoff | smc | snr | vwap | ema
+    reason: str = ""          # spring/sos/choch detail for logs/Telegram
+    time_stop_bars: int = 0   # per-position; 0 = none (Wyckoff/alignment)
+    step_lock: bool = False   # agent_ws only; ema_smc/snr_vwap native TP/SL
+    atr_period: int = 14      # ATR length behind sig.atr (ema_smc: 12)
+    tp_offset_usd: float = 0.0  # TP shortened by this (ema_smc: 0.50)
+
+
+# ---------------------------------------------------------------------------
+# Indicators
+# ---------------------------------------------------------------------------
+
+def _true_range(bar: Candle, prev_close: float | None) -> float:
+    if prev_close is None:
+        return bar.high - bar.low
+    return max(
+        bar.high - bar.low,
+        abs(bar.high - prev_close),
+        abs(bar.low - prev_close),
+    )
+
+
+def atr_wilder(bars: list[Candle], period: int = 14) -> float | None:
+    """Wilder's ATR as of the last bar in ``bars`` (all closed bars).
+
+    First ATR value is the simple mean of the first ``period`` true
+    ranges, then smoothed: ATR = (prev_ATR * (period-1) + TR) / period.
+    Returns None when there are not enough bars.
+    """
+    if len(bars) < period + 1:
+        return None
+    trs = [_true_range(bars[0], None)]
+    for i in range(1, len(bars)):
+        trs.append(_true_range(bars[i], bars[i - 1].close))
+    atr = sum(trs[1:period + 1]) / period
+    for tr in trs[period + 1:]:
+        atr = (atr * (period - 1) + tr) / period
+    return atr
+
+
+def session_vwap(bars: list[Candle], day_start: datetime) -> float:
+    """Volume-weighted typical price of closed bars since ``day_start``.
+
+    Mirrors MQL5 SessionVWAP(): typical = (H+L+C)/3, weight = volume.
+    Returns 0 when there is no volume (caller treats it as "no VWAP").
+    """
+    pv = 0.0
+    v = 0.0
+    for b in bars:
+        if b.time < day_start:
+            continue
+        tp = (b.high + b.low + b.close) / 3.0
+        pv += tp * b.volume
+        v += b.volume
+    return pv / v if v > 0 else 0.0
+
+
+def avg_volume(bars: list[Candle], lookback: int = 20) -> float | None:
+    """Mean volume of the ``lookback`` bars before the last bar.
+
+    Mirrors MQL5 AvgVol() which averages indexes 2..21 relative to the
+    signal bar (index 1). Returns None when not enough history exists.
+    """
+    if len(bars) < lookback + 1:
+        return None
+    window = bars[-(lookback + 1):-1]
+    return sum(b.volume for b in window) / len(window)
+
+
+# ---------------------------------------------------------------------------
+# Lot / time-stop helpers
+# ---------------------------------------------------------------------------
+
+def fixed_lot(lot: float, vol_min: float, vol_max: float,
+              vol_step: float) -> float:
+    """Fixed lot adjusted to the broker's volume step/min/max.
+
+    Mirrors MQL5 Lots(): floor to step, 0 when below the minimum.
+    """
+    if vol_step > 0:
+        lot = math.floor(lot / vol_step) * vol_step
+    if lot < vol_min:
+        return 0.0
+    return min(lot, vol_max)
+
+
+def bars_since_open(open_bar_start: datetime, current_bar_start: datetime,
+                    interval_minutes: int) -> int:
+    """Bars elapsed since the bar that contains the position open time.
+
+    Mirrors MQL5 ``iBarShift(open_time)``: 0 while still inside the open
+    bar, 1 after the first bar close, and so on.
+    """
+    delta = (current_bar_start - open_bar_start).total_seconds()
+    return int(delta // (interval_minutes * 60))
+
+
+def in_trading_hours(hour: int, start_hour: int = 9, end_hour: int = 20) -> bool:
+    return start_hour <= hour < end_hour
+
+
+# ---------------------------------------------------------------------------
+# Signal evaluation (the whole MQL5 OnTick signal block, pure)
+# ---------------------------------------------------------------------------
+
+_EPS = 1e-9
+
+
+def _lower_wick(b: Candle) -> float:
+    return min(b.open, b.close) - b.low
+
+
+def _upper_wick(b: Candle) -> float:
+    return b.high - max(b.open, b.close)
+
+
+def _is_thin_doji(b: Candle, ratio: float) -> bool:
+    rng = b.high - b.low
+    return rng > 0 and abs(b.close - b.open) <= ratio * rng
+
+
+def evaluate_signal(
+    bars: list[Candle],
+    day_start: datetime,
+    bid: float,
+    ask: float,
+    spread_usd: float,
+    hour: int,
+    trades_today: int,
+    cfg: StrategyConfig | None = None,
+) -> Signal | None:
+    """Body-alignment 4-candle sequence (user guide, locked 2026-12-14).
+
+    bars[-3], bars[-2], bars[-1] are candles 1-3 (closed); entry is at
+    the open of candle 4, i.e. the current bid/ask.
+
+    BUY:  candle 2 red, candle 3 green (candle 1 red when required),
+          body BOTTOMS of candles 2-3 aligned within align_tol_usd,
+          red lower wick LONGER than green lower wick and at least
+          min_wick_usd.
+    SELL: candle 2 green, candle 3 red (candle 1 green when required),
+          body TOPS aligned, green upper wick longer than red upper
+          wick and at least min_wick_usd.
+    Wick comparison reversed -> NO ENTRY (guide's bottom panels).
+    """
+    cfg = cfg or StrategyConfig()
+    if len(bars) < 3:
+        return None
+    if not in_trading_hours(hour, cfg.start_hour, cfg.end_hour):
+        return None
+    if spread_usd > cfg.max_spread_usd:
+        return None
+    if cfg.max_trades_day > 0 and trades_today >= cfg.max_trades_day:
+        return None
+
+    atr = atr_wilder(bars, cfg.atr_period) or 0.0
+    vwap = session_vwap(bars, day_start)
+    c1, c2, c3 = bars[-3], bars[-2], bars[-1]
+    # Thin-doji filter (user rule 2026-12-15): if candle 2 OR candle 3
+    # is a thin doji (weak momentum), no entry even when aligned.
+    if cfg.doji_body_ratio > 0 and (
+            _is_thin_doji(c2, cfg.doji_body_ratio)
+            or _is_thin_doji(c3, cfg.doji_body_ratio)):
+        return None
+    # Minimum body (user rule 2026-12-15): candles 1, 2 and 3 must each
+    # have a body of at least $0.8, otherwise no entry.
+    if cfg.min_body_usd > 0 and any(
+            abs(c.close - c.open) < cfg.min_body_usd - 1e-9
+            for c in (c1, c2, c3)):
+        return None
+
+    def flat_or_fallback(side, entry, sl_fallback):
+        if cfg.tp_flat > 0 and cfg.sl_flat > 0:
+            if side == "buy":
+                return entry - cfg.sl_flat, entry + cfg.tp_flat, cfg.sl_flat
+            return entry + cfg.sl_flat, entry - cfg.tp_flat, cfg.sl_flat
+        risk = abs(entry - sl_fallback)
+        tp = entry + cfg.min_rr * risk if side == "buy" \
+            else entry - cfg.min_rr * risk
+        return sl_fallback, tp, risk
+
+    # --- BUY: red -> green, body bottoms aligned, red wick longer ---
+    buy_ok = (c2.close < c2.open and c3.close > c3.open
+              and (not cfg.require_first_color or c1.close < c1.open))
+    align_buy = abs(min(c2.open, c2.close) - min(c3.open, c3.close))
+    if buy_ok and align_buy <= cfg.align_tol_usd \
+            and _lower_wick(c2) > _lower_wick(c3) \
+            and _lower_wick(c2) >= cfg.min_wick_usd:
+        sl, tp, risk = flat_or_fallback("buy", ask, c2.low - cfg.sl_buffer)
+        return Signal(side="buy", entry_price=ask, sl=sl, tp=tp, risk=risk,
+                      level=min(c3.open, c3.close),
+                      sweep_depth=_lower_wick(c2) - _lower_wick(c3),
+                      vwap=vwap, atr=atr)
+
+    # --- SELL: green -> red, body tops aligned, green wick longer ---
+    sell_ok = (c2.close > c2.open and c3.close < c3.open
+               and (not cfg.require_first_color or c1.close > c1.open))
+    align_sell = abs(max(c2.open, c2.close) - max(c3.open, c3.close))
+    if sell_ok and align_sell <= cfg.align_tol_usd \
+            and _upper_wick(c2) > _upper_wick(c3) \
+            and _upper_wick(c2) >= cfg.min_wick_usd:
+        sl, tp, risk = flat_or_fallback("sell", bid, c2.high + cfg.sl_buffer)
+        return Signal(side="sell", entry_price=bid, sl=sl, tp=tp, risk=risk,
+                      level=max(c3.open, c3.close),
+                      sweep_depth=_upper_wick(c2) - _upper_wick(c3),
+                      vwap=vwap, atr=atr)
+
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Agent Wyckoff + SMC scouts (mirror of backtest/agent_xau_backtest.py)
+# ---------------------------------------------------------------------------
+
+def volume_sma_incl(bars: list[Candle], period: int = 20) -> float | None:
+    """SMA of volume over the last ``period`` bars INCLUDING the signal
+    bar. Pine ta.sma(volume, 20) and the backtest VSMA both include the
+    current bar; avg_volume() above deliberately excludes it."""
+    if len(bars) < period:
+        return None
+    return sum(b.volume for b in bars[-period:]) / period
+
+
+def wyckoff_signal(bars: list[Candle], cfg: StrategyConfig,
+                   atr: float) -> tuple[int, str]:
+    """(side, kind) on the last closed bar; side 0 = no signal.
+
+    Spring/Upthrust: wick beyond the prior-100-bar range, close back
+    inside, candle colour with the reversal. SOS: close breaks the
+    range (previous close still inside) with body >= 0.8xATR. Both
+    need volume >= 1.2x SMA20 (incl. current bar)."""
+    rb = cfg.agent_range_bars
+    if len(bars) < rb + 1 or atr <= 0:
+        return 0, ""
+    bar, prev = bars[-1], bars[-2]
+    hi = max(b.high for b in bars[-rb - 1:-1])
+    lo = min(b.low for b in bars[-rb - 1:-1])
+    vsma = volume_sma_incl(bars, 20)
+    if vsma and bar.volume < cfg.agent_vol_mult * vsma:
+        return 0, ""
+    if bar.low < lo and bar.close > lo and bar.close > bar.open:
+        return 1, "spring"
+    if bar.high > hi and bar.close < hi and bar.close < bar.open:
+        return -1, "upthrust"
+    if (bar.close > hi and prev.close <= hi
+            and abs(bar.close - bar.open) >= 0.8 * atr):
+        return 1, "sos"
+    if (bar.close < lo and prev.close >= lo
+            and abs(bar.close - bar.open) >= 0.8 * atr):
+        return -1, "sos"
+    return 0, ""
+
+
+def smc_sides(bars: list[Candle], swing: int = 5) -> list[int]:
+    """SMC CHoCH side per bar, Pine-faithful.
+
+    A pivot at bar j is only known at bar j+swing. Trend follows close
+    vs the last confirmed swing high/low. A signal needs the PREVIOUS
+    bar's trend against the break plus a fresh cross of the swing
+    (close beyond, previous close not beyond)."""
+    n = len(bars)
+    sides = [0] * n
+    last_ph = last_pl = None
+    trend = 0
+    for i in range(n):
+        j = i - swing
+        if j >= swing:
+            window = bars[j - swing:j + swing + 1]
+            if bars[j].high == max(b.high for b in window):
+                last_ph = bars[j].high
+            if bars[j].low == min(b.low for b in window):
+                last_pl = bars[j].low
+        prev_trend = trend
+        if last_ph is not None and bars[i].close > last_ph:
+            trend = 1
+        elif last_pl is not None and bars[i].close < last_pl:
+            trend = -1
+        if i > 0 and last_ph is not None and prev_trend == -1 \
+                and bars[i].close > last_ph \
+                and bars[i - 1].close <= last_ph:
+            sides[i] = 1
+        elif i > 0 and last_pl is not None and prev_trend == 1 \
+                and bars[i].close < last_pl \
+                and bars[i - 1].close >= last_pl:
+            sides[i] = -1
+    return sides
+
+
+def smc_signal(bars: list[Candle], cfg: StrategyConfig) -> int:
+    if not bars:
+        return 0
+    return smc_sides(bars, cfg.agent_swing)[-1]
+
+
+def agent_diagnostics(bars: list[Candle], cfg: StrategyConfig) -> dict:
+    """Values for the per-bar scan log (no side effects)."""
+    atr = atr_wilder(bars, cfg.atr_period) or 0.0
+    rb = cfg.agent_range_bars
+    hi = max((b.high for b in bars[-rb - 1:-1]), default=0.0) \
+        if len(bars) > rb else 0.0
+    lo = min((b.low for b in bars[-rb - 1:-1]), default=0.0) \
+        if len(bars) > rb else 0.0
+    vsma = volume_sma_incl(bars, 20)
+    w_side, w_kind = wyckoff_signal(bars, cfg, atr)
+    return {
+        "atr": atr, "range_hi": hi, "range_lo": lo,
+        "vol_ratio": (bars[-1].volume / vsma) if vsma and bars else 0.0,
+        "wyckoff_side": w_side, "wyckoff_kind": w_kind,
+        "smc_side": smc_signal(bars, cfg),
+        "history": len(bars),
+    }
+
+
+def evaluate_agent_signal(
+    bars: list[Candle],
+    bid: float,
+    ask: float,
+    spread_usd: float,
+    cfg: StrategyConfig | None = None,
+) -> Signal | None:
+    """Chief: 1 position (caller enforces), first signal wins; on the
+    same bar Wyckoff outranks SMC. SL 2xATR (=1R), TP 2R. SMC carries
+    a 48-bar time stop, Wyckoff none. The only inherited gate kept is
+    the live spread cap; alignment gates (hours/body/doji/tolerance)
+    do NOT apply here."""
+    cfg = cfg or StrategyConfig()
+    if len(bars) < cfg.agent_min_history_bars:
+        return None
+    if spread_usd > cfg.max_spread_usd:
+        return None
+    atr = atr_wilder(bars, cfg.atr_period)
+    if not atr or atr <= 0:
+        return None
+    w_side, w_kind = wyckoff_signal(bars, cfg, atr)
+    if w_side:
+        side, scout, reason, ts = w_side, "wyckoff", w_kind, 0
+    else:
+        s_side = smc_signal(bars, cfg)
+        if not s_side:
+            return None
+        side, scout, reason = s_side, "smc", "choch"
+        ts = cfg.agent_smc_time_stop_bars
+    entry = ask if side == 1 else bid
+    risk = cfg.agent_sl_atr_mult * atr
+    return Signal(
+        side="buy" if side == 1 else "sell",
+        entry_price=entry,
+        sl=entry - risk * side,
+        tp=entry + cfg.agent_tp_rr * risk * side,
+        risk=risk, level=bars[-1].close, sweep_depth=0.0,
+        vwap=0.0, atr=atr, scout=scout, reason=reason,
+        time_stop_bars=ts, step_lock=True)
+
+
+# ---------------------------------------------------------------------------
+# Agent SNR Breakout + VWAP Reclaim (mirror of backtest/pair_custom_grid.py)
+# ---------------------------------------------------------------------------
+
+WIB = ZoneInfo("Asia/Jakarta")
+
+
+def snr_levels(bars: list[Candle], swing: int = 8):
+    """Last confirmed swing high/low as of the last bar.
+
+    Pivot at bar j (highest high / lowest low of j-swing..j+swing) is
+    only known at bar j+swing, exactly like the backtest loop. Any
+    trend: no trend filter (that is what separates SNR from SMC)."""
+    n = len(bars)
+    last_ph = last_pl = None
+    for i in range(n):
+        j = i - swing
+        if j >= swing:
+            window = bars[j - swing:j + swing + 1]
+            if bars[j].high == max(b.high for b in window):
+                last_ph = bars[j].high
+            if bars[j].low == min(b.low for b in window):
+                last_pl = bars[j].low
+    return last_ph, last_pl
+
+
+def snr_signal(bars: list[Candle], cfg: StrategyConfig):
+    """(side, level) fresh close cross of confirmed swing on last bar."""
+    if len(bars) < 2 * cfg.snr_swing + 2:
+        return 0, 0.0
+    last_ph, last_pl = snr_levels(bars, cfg.snr_swing)
+    bar, prev = bars[-1], bars[-2]
+    if last_ph is not None and bar.close > last_ph and prev.close <= last_ph:
+        return 1, last_ph
+    if last_pl is not None and bar.close < last_pl and prev.close >= last_pl:
+        return -1, last_pl
+    return 0, 0.0
+
+
+def daily_vwap_series(bars: list[Candle]) -> list[float]:
+    """Daily VWAP per bar, reset on WIB (Asia/Jakarta) day.
+
+    Typical price (H+L+C)/3 weighted by bar volume, cumulative from
+    the first bar of the WIB day present in ``bars``. If the bot
+    starts mid-day and bootstrap only returned part of the day, the
+    VWAP is partial-day (from the earliest bar held) until the next
+    WIB midnight; bootstrap 300 bars (~25h) normally covers the full
+    current day. Zero-volume day falls back to typical price, same
+    as the backtest. Live volume is Exness tick count, backtest used
+    OANDA volume: values will diverge somewhat."""
+    out = []
+    cum_pv = cum_v = 0.0
+    cur_day = None
+    for b in bars:
+        day = b.time.astimezone(WIB).date()
+        if day != cur_day:
+            cur_day = day
+            cum_pv = cum_v = 0.0
+        tp = (b.high + b.low + b.close) / 3.0
+        cum_pv += tp * b.volume
+        cum_v += b.volume
+        out.append(cum_pv / cum_v if cum_v > 0 else tp)
+    return out
+
+
+def vwap_reclaim_signal(bars: list[Candle]):
+    """(side, vwap) close crosses daily VWAP on the last bar.
+
+    Previous bar compared against ITS OWN day's VWAP (backtest:
+    C[i-1] vs vwap[i-1]), so a first-bar-of-day cross can signal
+    against yesterday's final VWAP."""
+    if len(bars) < 2:
+        return 0, 0.0
+    vw = daily_vwap_series(bars)
+    bar, prev = bars[-1], bars[-2]
+    if bar.close > vw[-1] and prev.close <= vw[-2]:
+        return 1, vw[-1]
+    if bar.close < vw[-1] and prev.close >= vw[-2]:
+        return -1, vw[-1]
+    return 0, vw[-1]
+
+
+def snr_vwap_diagnostics(bars: list[Candle], cfg: StrategyConfig) -> dict:
+    atr = atr_wilder(bars, cfg.atr_period) or 0.0
+    snr_side, snr_level = snr_signal(bars, cfg)
+    vwap_side, vwap = vwap_reclaim_signal(bars)
+    last_ph, last_pl = snr_levels(bars, cfg.snr_swing) if bars else (None, None)
+    # VWAP coverage of the current WIB day (partial-day detection)
+    vwap_bars_today = 0
+    vwap_day_start = None
+    if bars:
+        today = bars[-1].time.astimezone(WIB).date()
+        for b in bars:
+            if b.time.astimezone(WIB).date() == today:
+                if vwap_day_start is None:
+                    vwap_day_start = b.time.astimezone(WIB)
+                vwap_bars_today += 1
+    return {
+        "atr": atr, "snr_side": snr_side, "snr_level": snr_level,
+        "swing_hi": last_ph or 0.0, "swing_lo": last_pl or 0.0,
+        "vwap_side": vwap_side, "vwap": vwap,
+        "vwap_bars_today": vwap_bars_today,
+        "vwap_day_start": vwap_day_start,
+        "history": len(bars),
+    }
+
+
+def evaluate_snr_vwap_signal(
+    bars: list[Candle],
+    bid: float,
+    ask: float,
+    spread_usd: float,
+    cfg: StrategyConfig | None = None,
+) -> Signal | None:
+    """Chief: 1 position (caller enforces), first signal wins; on the
+    same bar SNR outranks VWAP. SNR: SL 1.5xATR, TP 1.5R, time stop
+    48 bars. VWAP: SL 2xATR, TP 3R, no time stop. No step-lock, no
+    alignment gates; only history + spread cap gates."""
+    cfg = cfg or StrategyConfig()
+    if len(bars) < cfg.snr_vwap_min_history_bars:
+        return None
+    if spread_usd > cfg.max_spread_usd:
+        return None
+    atr = atr_wilder(bars, cfg.atr_period)
+    if not atr or atr <= 0:
+        return None
+    snr_side, snr_level = snr_signal(bars, cfg)
+    if snr_side:
+        side, scout, reason = snr_side, "snr", "breakout"
+        level, vwap = snr_level, daily_vwap_series(bars)[-1]
+        risk = cfg.snr_sl_atr_mult * atr
+        tp_dist = cfg.snr_tp_rr * risk
+        ts = cfg.snr_time_stop_bars
+    else:
+        vwap_side, vwap = vwap_reclaim_signal(bars)
+        if not vwap_side:
+            return None
+        side, scout, reason = vwap_side, "vwap", "reclaim"
+        level = vwap
+        risk = cfg.vwap_sl_atr_mult * atr
+        tp_dist = cfg.vwap_tp_rr * risk
+        ts = 0
+    entry = ask if side == 1 else bid
+    return Signal(
+        side="buy" if side == 1 else "sell",
+        entry_price=entry,
+        sl=entry - risk * side,
+        tp=entry + tp_dist * side,
+        risk=risk, level=level, sweep_depth=0.0,
+        vwap=vwap, atr=atr, scout=scout, reason=reason,
+        time_stop_bars=ts, atr_period=cfg.atr_period)
+
+
+def step_lock_offset(side: int, entry: float, risk: float,
+                     favourable_price: float,
+                     current_offset: float | None) -> float | None:
+    """Step-lock state machine. ``favourable_price`` is the exit-side
+    price (bid for a buy, ask for a sell). Returns the locked offset
+    from entry in price units: None = not triggered yet, 0.0 =
+    breakeven (+1R reached), 0.5*risk = locked profit (+1.5R).
+    The offset never moves backwards."""
+    if risk <= 0 or entry <= 0:
+        return current_offset
+    excursion = (favourable_price - entry) * side
+    target = current_offset
+    if excursion >= 1.5 * risk:
+        target = 0.5 * risk
+    elif excursion >= 1.0 * risk and target is None:
+        target = 0.0
+    if current_offset is not None and target is not None:
+        target = max(target, current_offset)
+    return target
+
+
+def lock_exit_hit(side: int, entry: float, locked_offset: float | None,
+                  exit_price: float) -> bool:
+    """Virtual-lock exit check: exit-side price back at/through the
+    locked level. Only used when the broker SL could not be moved."""
+    if locked_offset is None:
+        return False
+    level = entry + locked_offset * side
+    return exit_price <= level if side == 1 else exit_price >= level
+
+
+def round_price(value: float, digits: int) -> float:
+    """Round a price to the instrument's digit precision."""
+    return round(value, digits)
+
+
+# ---------------------------------------------------------------------------
+# Agent EMA Cross + SMC stabil (mirror of backtest/restart_grid_2026-12-19.py)
+# ---------------------------------------------------------------------------
+
+def ema_series(values: list[float], period: int) -> list[float]:
+    """EMA seeded with the first value, k=2/(p+1) — exactly the
+    restart-grid ema() (not SMA-seeded Pine ta.ema)."""
+    if not values:
+        return []
+    k = 2 / (period + 1)
+    out = [values[0]]
+    for v in values[1:]:
+        out.append(v * k + out[-1] * (1 - k))
+    return out
+
+
+def ema_cross_signal(bars: list[Candle], cfg: StrategyConfig):
+    """(side, ema_fast, ema_slow) fresh EMA10/20 cross on last bar.
+
+    BUY: fast > slow now, fast <= slow previous bar. SELL mirrored.
+    Same inequalities as restart grid EMACross."""
+    if len(bars) < 2:
+        return 0, 0.0, 0.0
+    closes = [b.close for b in bars]
+    ef = ema_series(closes, cfg.ema_fast)
+    es = ema_series(closes, cfg.ema_slow)
+    if ef[-1] > es[-1] and ef[-2] <= es[-2]:
+        return 1, ef[-1], es[-1]
+    if ef[-1] < es[-1] and ef[-2] >= es[-2]:
+        return -1, ef[-1], es[-1]
+    return 0, ef[-1], es[-1]
+
+
+def ema_smc_diagnostics(bars: list[Candle], cfg: StrategyConfig) -> dict:
+    atr = atr_wilder(bars, cfg.ema_smc_atr_period) or 0.0
+    ema_side, ef, es = ema_cross_signal(bars, cfg)
+    return {
+        "atr": atr, "ema_side": ema_side, "ema_fast": ef, "ema_slow": es,
+        "smc_side": smc_sides(bars, cfg.ema_smc_swing)[-1] if bars else 0,
+        "history": len(bars),
+    }
+
+
+def evaluate_ema_smc_signal(
+    bars: list[Candle],
+    bid: float,
+    ask: float,
+    spread_usd: float,
+    cfg: StrategyConfig | None = None,
+) -> Signal | None:
+    """Chief: 1 position (caller enforces), first signal wins; on the
+    same bar EMA outranks SMC (restart grid pair order: EMACross is
+    scout A, SMC scout B; chief tie -> scout A). EMA10/20 cross:
+    SL 2.5xATR12, TP 1.5R-$0.50, no time stop. SMC CHoCH swing5
+    (Pine-faithful smc_sides): SL 2xATR12, TP 3R-$0.50, TS48.
+    TP offset $0.50 = 5 USC at lot 0.10 (user 2026-12-19).
+    No step-lock, no alignment gates; only history + spread cap."""
+    cfg = cfg or StrategyConfig()
+    if len(bars) < cfg.ema_smc_min_history_bars:
+        return None
+    if spread_usd > cfg.max_spread_usd:
+        return None
+    atr = atr_wilder(bars, cfg.ema_smc_atr_period)
+    if not atr or atr <= 0:
+        return None
+    ema_side, ef, es = ema_cross_signal(bars, cfg)
+    if ema_side:
+        side, scout, reason = ema_side, "ema", "ema10/20-cross"
+        level = ef
+        risk = cfg.ema_sl_atr_mult * atr
+        tp_dist = max(cfg.ema_tp_rr * risk - cfg.ema_smc_tp_offset_usd, 0.01)
+        ts = 0
+    else:
+        smc_side = smc_sides(bars, cfg.ema_smc_swing)[-1]
+        if not smc_side:
+            return None
+        side, scout, reason = smc_side, "smc", "choch"
+        level = bars[-1].close
+        risk = cfg.ema_smc_sl_atr_mult * atr
+        tp_dist = max(cfg.ema_smc_tp_rr * risk - cfg.ema_smc_tp_offset_usd, 0.01)
+        ts = cfg.ema_smc_time_stop_bars
+    entry = ask if side == 1 else bid
+    return Signal(
+        side="buy" if side == 1 else "sell",
+        entry_price=entry,
+        sl=entry - risk * side,
+        tp=entry + tp_dist * side,
+        risk=risk, level=level, sweep_depth=0.0,
+        vwap=0.0, atr=atr, scout=scout, reason=reason,
+        time_stop_bars=ts, atr_period=cfg.ema_smc_atr_period,
+        tp_offset_usd=cfg.ema_smc_tp_offset_usd)
+
+
+# ---------------------------------------------------------------------------
+# Fractal Drift Continuity Trend scout (REBUILD from public description;
+# SchizoQuant source protected/not exposed) — gacor stabil 2026-12-19
+# Mirror of backtest/fractal_drift_ema_smc_2026-12-19.py exactly.
+# ---------------------------------------------------------------------------
+
+def atr_series(bars: list[Candle], period: int = 14) -> list[float]:
+    """Wilder ATR per bar, restart-grid seeding: out[period] = mean of
+    TR[1..period], 0 before that."""
+    n = len(bars)
+    out = [0.0] * n
+    if n <= period:
+        return out
+    tr = [0.0] * n
+    for i in range(1, n):
+        tr[i] = _true_range(bars[i], bars[i - 1].close)
+    s = sum(tr[1:period + 1]) / period
+    out[period] = s
+    for i in range(period + 1, n):
+        s = (s * (period - 1) + tr[i]) / period
+        out[i] = s
+    return out
+
+
+def fractal_drift_series(bars: list[Candle], cfg: StrategyConfig) -> dict:
+    """Dimension/trendline/pressure/regime/flip-side per bar (rebuild).
+
+    D = log2((r1+r2)/full)+1 clamped 1..2 (halves vs full range),
+    seeded 1.5 before length; Ds = EMA(D, dim_smooth) seeded first;
+    trendline alpha = clamp(exp(-4.6*(Ds-1)), .01, 1) seeded close[0];
+    pressure = EMA(drift + disp_w*cap(disp,+-2), press_smooth),
+    drift/disp ATR14-normalised; regime flips when pressure crosses
+    adaptive thr = base*(1+protection*(Ds-1)) with price on the right
+    side of trendline, or impulse close beyond trendline +-impulse*ATR
+    breaking prev high/low. Initial regime from pressure sign, no flip."""
+    n = len(bars)
+    length, half = cfg.fractal_length, cfg.fractal_length // 2
+    dim = [1.5] * n
+    for i in range(length - 1, n):
+        full = (max(b.high for b in bars[i - length + 1:i + 1])
+                - min(b.low for b in bars[i - length + 1:i + 1]))
+        r2 = (max(b.high for b in bars[i - half + 1:i + 1])
+              - min(b.low for b in bars[i - half + 1:i + 1]))
+        r1 = (max(b.high for b in bars[i - 2 * half + 1:i - half + 1])
+              - min(b.low for b in bars[i - 2 * half + 1:i - half + 1]))
+        if full > 0 and r1 + r2 > 0:
+            dim[i] = min(2.0, max(1.0, math.log((r1 + r2) / full)
+                                  / math.log(2) + 1))
+    ds = ema_series(dim, cfg.fractal_dim_smooth) if n else []
+    tl = [bars[0].close] * n if n else []
+    for i in range(1, n):
+        alpha = min(1.0, max(0.01, math.exp(-4.6 * (ds[i] - 1))))
+        tl[i] = alpha * bars[i].close + (1 - alpha) * tl[i - 1]
+    atr = atr_series(bars, cfg.fractal_atr_period)
+    raw = [0.0] * n
+    for i in range(n):
+        if i >= cfg.fractal_drift_lb and atr[i] > 0:
+            drift = (tl[i] - tl[i - cfg.fractal_drift_lb]) / atr[i]
+            disp = max(-2.0, min(2.0, (bars[i].close - tl[i]) / atr[i]))
+            raw[i] = drift + cfg.fractal_disp_w * disp
+    press = ema_series(raw, cfg.fractal_press_smooth) if n else []
+    regime = [0] * n
+    flips = [0] * n
+    state = 0
+    for i in range(n):
+        thr = cfg.fractal_base_thr * (1 + cfg.fractal_protection
+                                      * max(0.0, ds[i] - 1))
+        c = bars[i].close
+        if state == 0:
+            state = 1 if press[i] >= 0 else -1
+        elif state == -1:
+            if (press[i] > thr and c > tl[i]) or (
+                    cfg.fractal_impulse_atr < 9 and atr[i] > 0
+                    and c > tl[i] + cfg.fractal_impulse_atr * atr[i]
+                    and i > 0 and c > bars[i - 1].high):
+                state = 1
+                flips[i] = 1
+        elif state == 1:
+            if (press[i] < -thr and c < tl[i]) or (
+                    cfg.fractal_impulse_atr < 9 and atr[i] > 0
+                    and c < tl[i] - cfg.fractal_impulse_atr * atr[i]
+                    and i > 0 and c < bars[i - 1].low):
+                state = -1
+                flips[i] = -1
+        regime[i] = state
+    return {"dim": ds, "trendline": tl, "pressure": press,
+            "regime": regime, "flips": flips, "atr14": atr}
+
+
+def fractal_signal(bars: list[Candle], cfg: StrategyConfig):
+    """(flip_side, regime, pressure, thr, dim, trendline) last bar."""
+    if not bars:
+        return 0, 0, 0.0, 0.0, 0.0, 0.0
+    f = fractal_drift_series(bars, cfg)
+    thr = cfg.fractal_base_thr * (1 + cfg.fractal_protection
+                                  * max(0.0, f["dim"][-1] - 1))
+    return (f["flips"][-1], f["regime"][-1], f["pressure"][-1], thr,
+            f["dim"][-1], f["trendline"][-1])
+
+
+def ema_smc_fractal_diagnostics(bars: list[Candle],
+                                cfg: StrategyConfig) -> dict:
+    diag = ema_smc_diagnostics(bars, cfg)
+    side, regime, press, thr, dim, tl = fractal_signal(bars, cfg)
+    diag.update({"fractal_side": side, "fractal_regime": regime,
+                 "fractal_pressure": press, "fractal_thr": thr,
+                 "fractal_dim": dim, "fractal_trendline": tl})
+    return diag
+
+
+def evaluate_ema_smc_fractal_signal(
+    bars: list[Candle],
+    bid: float,
+    ask: float,
+    spread_usd: float,
+    cfg: StrategyConfig | None = None,
+) -> Signal | None:
+    """Chief 1 position, tie EMA > SMC > Fractal (backtest list order).
+    EMA/SMC exits exactly as evaluate_ema_smc_signal; Fractal regime
+    flip: SL 2xATR12, TP 2R-$0.50, time stop 48. Fractal rebuild."""
+    cfg = cfg or StrategyConfig()
+    if len(bars) < cfg.ema_smc_min_history_bars:
+        return None
+    if spread_usd > cfg.max_spread_usd:
+        return None
+    atr = atr_wilder(bars, cfg.ema_smc_atr_period)
+    if not atr or atr <= 0:
+        return None
+    ema_side, ef, es = ema_cross_signal(bars, cfg)
+    if ema_side:
+        side, scout, reason, level = ema_side, "ema", "ema10/20-cross", ef
+        risk = cfg.ema_sl_atr_mult * atr
+        tp_dist = max(cfg.ema_tp_rr * risk - cfg.ema_smc_tp_offset_usd, 0.01)
+        ts = 0
+    else:
+        smc_side = smc_sides(bars, cfg.ema_smc_swing)[-1]
+        if smc_side:
+            side, scout, reason = smc_side, "smc", "choch"
+            level = bars[-1].close
+            risk = cfg.ema_smc_sl_atr_mult * atr
+            tp_dist = max(cfg.ema_smc_tp_rr * risk
+                          - cfg.ema_smc_tp_offset_usd, 0.01)
+            ts = cfg.ema_smc_time_stop_bars
+        else:
+            f_side, regime, press, thr, dim, tl = fractal_signal(bars, cfg)
+            if not f_side:
+                return None
+            side, scout = f_side, "fractal"
+            reason = "fractal-regime-flip"
+            level = tl
+            risk = cfg.fractal_sl_atr_mult * atr
+            tp_dist = max(cfg.fractal_tp_rr * risk
+                          - cfg.ema_smc_tp_offset_usd, 0.01)
+            ts = cfg.fractal_time_stop_bars
+    entry = ask if side == 1 else bid
+    return Signal(
+        side="buy" if side == 1 else "sell",
+        entry_price=entry,
+        sl=entry - risk * side,
+        tp=entry + tp_dist * side,
+        risk=risk, level=level, sweep_depth=0.0,
+        vwap=0.0, atr=atr, scout=scout, reason=reason,
+        time_stop_bars=ts, atr_period=cfg.ema_smc_atr_period,
+        tp_offset_usd=cfg.ema_smc_tp_offset_usd)
+
+
+# ---------------------------------------------------------------------------
+# Ibnu "gacor stabil" (mega tournament 2026-12-19, best-of-3,274,388)
+# Scout 1 [swing] Fractal rebuild L30 dim5 drift20 disp0.5 press3 thr0.4
+#   prot0.5 impulse OFF, EMA200 side filter, SL 2.5xATR14, TP 5R, no TS,
+#   no step-lock.
+# Scout 2 [sniper] SMC swing5, confluence3 (>=1 OTHER family of the 12
+#   tournament families signalled same side within bars [i-3, i], union
+#   over all their params), SL 2.5xATR14, TP 4R, TS48, step-lock Ibnu
+#   $6->5, $10->9, $15->14, $20->19, $25->24 (60->50..250->240 pips,
+#   1 pip = $0.10).
+# Chief 1 position, tie Fractal first (tournament list order), same-bar
+# re-entry after exit blocked by bot. Backtest 18Nov-17Dec2026 TV
+# OANDA:XAUUSD M5 lot0.10 spread3.5: +8,473/DD-264/n66. OOS 17-19Dec
+# -461, neighbor median +4,441: fragile in-sample selection, NOT a
+# live-profit promise. Fractal is a REBUILD (source protected).
+# ---------------------------------------------------------------------------
+
+IBNU_LOCK_LEVELS = [(6.0, 5.0), (10.0, 9.0), (15.0, 14.0),
+                    (20.0, 19.0), (25.0, 24.0)]
+
+
+def ibnu_lock_offset(side: int, entry: float, favourable_price: float,
+                     current_offset: float | None) -> float | None:
+    """Ibnu step-lock: favourable excursion (exit-side price) >= $6/$10/
+    $15/$20/$25 locks offset $5/$9/$14/$19/$24. Never moves backwards."""
+    if entry <= 0:
+        return current_offset
+    excursion = (favourable_price - entry) * side
+    target = current_offset
+    for trig, val in IBNU_LOCK_LEVELS:
+        if excursion >= trig and (target is None or val > target):
+            target = val
+    return target
+
+
+def _sma_series(x, p):
+    out, s = [], 0.0
+    for i, v in enumerate(x):
+        s += v
+        if i >= p:
+            s -= x[i - p]
+        out.append(s / min(i + 1, p))
+    return out
+
+
+def _rsi_series(C, p):
+    n = len(C); out = [50.0] * n; gain = loss = 0.0
+    for i in range(1, n):
+        ch = C[i] - C[i - 1]; g = max(ch, 0.0); l = max(-ch, 0.0)
+        if i <= p:
+            gain += g / p; loss += l / p
+            if i < p:
+                continue
+        else:
+            gain = (gain * (p - 1) + g) / p
+            loss = (loss * (p - 1) + l) / p
+        out[i] = 100.0 if loss == 0 else 100 - 100 / (1 + gain / loss)
+    return out
+
+
+def _adx_series(H, L, C, p=14):
+    n = len(C); out = [0.0] * n
+    tr_s = plus_s = minus_s = 0.0; dxs = []
+    for i in range(1, n):
+        up = H[i] - H[i - 1]; dn = L[i - 1] - L[i]
+        plus = up if (up > dn and up > 0) else 0.0
+        minus = dn if (dn > up and dn > 0) else 0.0
+        tr = max(H[i] - L[i], abs(H[i] - C[i - 1]), abs(L[i] - C[i - 1]))
+        if i <= p:
+            tr_s += tr; plus_s += plus; minus_s += minus
+            if i < p:
+                continue
+        else:
+            tr_s = tr_s - tr_s / p + tr
+            plus_s = plus_s - plus_s / p + plus
+            minus_s = minus_s - minus_s / p + minus
+        if tr_s == 0:
+            continue
+        pdi = 100 * plus_s / tr_s; mdi = 100 * minus_s / tr_s
+        dx = 100 * abs(pdi - mdi) / (pdi + mdi) if (pdi + mdi) else 0.0
+        dxs.append(dx)
+        out[i] = sum(dxs) / len(dxs) if len(dxs) <= p else \
+            (out[i - 1] * (p - 1) + dx) / p
+    return out
+
+
+def _pivot_sides(H, L, C, k, choch):
+    """SNR breakout (choch=False) / SMC CHoCH (choch=True), pivot known
+    k bars later, exactly restart_grid build_signal_sets."""
+    n = len(C); sides = [0] * n
+    last_ph = last_pl = None; trend = 0
+    for i in range(n):
+        j = i - k
+        if j >= k:
+            if H[j] == max(H[j - k:j + k + 1]):
+                last_ph = H[j]
+            if L[j] == min(L[j - k:j + k + 1]):
+                last_pl = L[j]
+        prev = trend
+        if last_ph is not None and C[i] > last_ph:
+            trend = 1
+        elif last_pl is not None and C[i] < last_pl:
+            trend = -1
+        if i > 0 and last_ph is not None and C[i] > last_ph \
+                and C[i - 1] <= last_ph and (not choch or prev == -1):
+            sides[i] = 1
+        elif i > 0 and last_pl is not None and C[i] < last_pl \
+                and C[i - 1] >= last_pl and (not choch or prev == 1):
+            sides[i] = -1
+    return sides
+
+
+def confluence_family_sides(bars: list[Candle]) -> dict:
+    """Per-family signal sides (union over tournament params) for the
+    12 families in the sniper confluence window. Mirrors
+    restart_grid build_signal_sets + style_grid alignment_signals.
+    Fractal is NOT in the window (tournament built window before
+    adding Fractal)."""
+    O = [b.open for b in bars]; H = [b.high for b in bars]
+    L = [b.low for b in bars]; C = [b.close for b in bars]
+    V = [b.volume for b in bars]; n = len(bars)
+    atr = atr_series(bars, 14); vsma = _sma_series(V, 20)
+    fam = {}
+
+    def union(side_lists):
+        out = [0] * n
+        for sides in side_lists:
+            for i, s in enumerate(sides):
+                if s:
+                    out[i] = s
+        return out
+
+    # RangeBreakout N10/20/30/50 (prior nb bars extreme)
+    lists = []
+    for nb in (10, 20, 30, 50):
+        sides = [0] * n
+        for i in range(nb + 1, n):
+            hi = max(H[i - nb:i]); lo = min(L[i - nb:i])
+            if C[i] > hi and C[i - 1] <= hi:
+                sides[i] = 1
+            elif C[i] < lo and C[i - 1] >= lo:
+                sides[i] = -1
+        lists.append(sides)
+    fam["RangeBreakout"] = union(lists)
+    fam["SNRBreakout"] = union([_pivot_sides(H, L, C, k, False)
+                                for k in (3, 5, 8)])
+    lists = []
+    for f, s in ((9, 21), (10, 20), (18, 74), (20, 50)):
+        ef, es = ema_series(C, f), ema_series(C, s); sides = [0] * n
+        for i in range(1, n):
+            if ef[i] > es[i] and ef[i - 1] <= es[i - 1]:
+                sides[i] = 1
+            elif ef[i] < es[i] and ef[i - 1] >= es[i - 1]:
+                sides[i] = -1
+        lists.append(sides)
+    fam["EMACross"] = union(lists)
+    # VWAP daily WIB reset + band1.5
+    vwap = [0.0] * n; sigma = [0.0] * n
+    cum_pv = cum_v = cum_p2v = 0.0; cur_day = None
+    for i in range(n):
+        day = (bars[i].time + timedelta(hours=7)).date()
+        if day != cur_day:
+            cur_day = day; cum_pv = cum_v = cum_p2v = 0.0
+        tp = (H[i] + L[i] + C[i]) / 3.0
+        cum_pv += tp * V[i]; cum_v += V[i]; cum_p2v += tp * tp * V[i]
+        if cum_v > 0:
+            m = cum_pv / cum_v; vwap[i] = m
+            sigma[i] = math.sqrt(max(cum_p2v / cum_v - m * m, 0.0))
+        else:
+            vwap[i] = tp
+    lists = []
+    sides = [0] * n
+    for i in range(1, n):
+        if C[i] > vwap[i] and C[i - 1] <= vwap[i - 1]:
+            sides[i] = 1
+        elif C[i] < vwap[i] and C[i - 1] >= vwap[i - 1]:
+            sides[i] = -1
+    lists.append(sides)
+    sides = [0] * n
+    for i in range(1, n):
+        if C[i] > vwap[i] + 1.5 * sigma[i] and \
+                C[i - 1] <= vwap[i - 1] + 1.5 * sigma[i - 1]:
+            sides[i] = 1
+        elif C[i] < vwap[i] - 1.5 * sigma[i] and \
+                C[i - 1] >= vwap[i - 1] - 1.5 * sigma[i - 1]:
+            sides[i] = -1
+    lists.append(sides)
+    fam["VWAP"] = union(lists)
+    lists = []
+    for p, lo_, hi_ in ((2, 10, 90), (14, 30, 70)):
+        r = _rsi_series(C, p); sides = [0] * n
+        for i in range(1, n):
+            if r[i] > lo_ and r[i - 1] <= lo_:
+                sides[i] = 1
+            elif r[i] < hi_ and r[i - 1] >= hi_:
+                sides[i] = -1
+        lists.append(sides)
+    fam["RSIMeanRev"] = union(lists)
+    sides = [0] * n; p = 20
+    for i in range(p, n):
+        w = C[i - p + 1:i + 1]; m = sum(w) / p
+        sd = math.sqrt(sum((x - m) ** 2 for x in w) / p)
+        wp = C[i - p:i]; mp = sum(wp) / p
+        sdp = math.sqrt(sum((x - mp) ** 2 for x in wp) / p)
+        if C[i] > m + 2 * sd and C[i - 1] <= mp + 2 * sdp:
+            sides[i] = 1
+        elif C[i] < m - 2 * sd and C[i - 1] >= mp - 2 * sdp:
+            sides[i] = -1
+    fam["BollingerBO"] = sides
+    e12, e26 = ema_series(C, 12), ema_series(C, 26)
+    macd = [a - b for a, b in zip(e12, e26)]; sig = ema_series(macd, 9)
+    sides = [0] * n
+    for i in range(1, n):
+        if macd[i] > sig[i] and macd[i - 1] <= sig[i - 1]:
+            sides[i] = 1
+        elif macd[i] < sig[i] and macd[i - 1] >= sig[i - 1]:
+            sides[i] = -1
+    fam["MACDCross"] = sides
+    kk = [50.0] * n
+    for i in range(13, n):
+        hi = max(H[i - 13:i + 1]); lo = min(L[i - 13:i + 1])
+        kk[i] = 100 * (C[i] - lo) / (hi - lo) if hi > lo else 50.0
+    dline = [sum(kk[max(0, i - 2):i + 1]) / len(kk[max(0, i - 2):i + 1])
+             for i in range(n)]
+    sides = [0] * n
+    for i in range(1, n):
+        if kk[i] > dline[i] and kk[i - 1] <= dline[i - 1] and kk[i] < 20:
+            sides[i] = 1
+        elif kk[i] < dline[i] and kk[i - 1] >= dline[i - 1] and kk[i] > 80:
+            sides[i] = -1
+    fam["Stochastic"] = sides
+    adx = _adx_series(H, L, C, 14); lists = []
+    for f, s in ((9, 21), (20, 50)):
+        ef, es = ema_series(C, f), ema_series(C, s); sides = [0] * n
+        for i in range(1, n):
+            if adx[i] < 25:
+                continue
+            if ef[i] > es[i] and ef[i - 1] <= es[i - 1]:
+                sides[i] = 1
+            elif ef[i] < es[i] and ef[i - 1] >= es[i - 1]:
+                sides[i] = -1
+        lists.append(sides)
+    fam["ADXEMACross"] = union(lists)
+    lists = []
+    for rng in (30, 50, 75, 100, 150):
+        raw = [0] * n
+        for i in range(rng + 1, n):
+            hi = max(H[i - rng:i]); lo = min(L[i - rng:i])
+            if L[i] < lo and C[i] > lo and C[i] > O[i]:
+                raw[i] = 1
+            elif H[i] > hi and C[i] < hi and C[i] < O[i]:
+                raw[i] = -1
+            elif C[i] > hi and C[i - 1] <= hi and \
+                    abs(C[i] - O[i]) >= 0.8 * atr[i]:
+                raw[i] = 1
+            elif C[i] < lo and C[i - 1] >= lo and \
+                    abs(C[i] - O[i]) >= 0.8 * atr[i]:
+                raw[i] = -1
+        for vol in (0, 1.0, 1.2, 1.5):
+            lists.append([raw[i] if (raw[i] and
+                          (V[i] >= vol * vsma[i] if vsma[i] else True))
+                          else 0 for i in range(n)])
+    fam["Wyckoff"] = union(lists)
+    fam["SMC"] = union([_pivot_sides(H, L, C, k, True)
+                        for k in (3, 5, 7, 10)])
+    sides = [0] * n
+    for i in range(2, n):
+        c1, c2, c3 = i - 2, i - 1, i
+        col = lambda j: 1 if C[j] > O[j] else (-1 if C[j] < O[j] else 0)
+        body = lambda j: abs(C[j] - O[j])
+        if min(body(c1), body(c2), body(c3)) < 0.8:
+            continue
+        if any(H[j] - L[j] > 0 and body(j) <= 0.10 * (H[j] - L[j])
+               for j in (c2, c3)):
+            continue
+        if col(c1) == -1 and col(c2) == -1 and col(c3) == 1:
+            b2, b3 = min(O[c2], C[c2]), min(O[c3], C[c3])
+            if abs(b2 - b3) <= 0.30 and (b2 - L[c2]) > (b3 - L[c3]):
+                sides[i] = 1
+        elif col(c1) == 1 and col(c2) == 1 and col(c3) == -1:
+            t2, t3 = max(O[c2], C[c2]), max(O[c3], C[c3])
+            if abs(t2 - t3) <= 0.30 and (H[c2] - t2) > (H[c3] - t3):
+                sides[i] = -1
+    fam["Alignment"] = sides
+    return fam
+
+
+def ibnu_diagnostics(bars: list[Candle], cfg: StrategyConfig) -> dict:
+    """Last-bar scout state for scan log (exact tournament params)."""
+    diag = {"history": len(bars), "fractal_side": 0, "fractal_regime": 0,
+            "fractal_pressure": 0.0, "fractal_thr": 0.0, "ema200": 0.0,
+            "ema200_ok": False, "smc_side": 0, "confluence": [],
+            "atr14": 0.0}
+    if len(bars) < 261:
+        return diag
+    fcfg = StrategyConfig(fractal_length=30, fractal_dim_smooth=5,
+                          fractal_drift_lb=20, fractal_disp_w=0.5,
+                          fractal_press_smooth=3, fractal_base_thr=0.4,
+                          fractal_protection=0.5,
+                          fractal_impulse_atr=99.0)  # impulse OFF
+    f = fractal_drift_series(bars, fcfg)
+    C = [b.close for b in bars]
+    ema200 = ema_series(C, 200)[-1]
+    side = f["flips"][-1]
+    diag.update({"fractal_side": side, "fractal_regime": f["regime"][-1],
+                 "fractal_pressure": f["pressure"][-1],
+                 "fractal_thr": 0.4 * (1 + 0.5 * max(0.0, f["dim"][-1] - 1)),
+                 "ema200": ema200,
+                 "ema200_ok": bool(side) and C[-1] != ema200
+                 and (C[-1] > ema200) == (side == 1),
+                 "atr14": atr_series(bars, 14)[-1]})
+    smc_side = _pivot_sides([b.high for b in bars], [b.low for b in bars],
+                            C, 5, True)[-1]
+    diag["smc_side"] = smc_side
+    if smc_side:
+        fam = confluence_family_sides(bars)
+        diag["confluence"] = sorted(
+            name for name, sides in fam.items() if name != "SMC"
+            and any(sides[j] == smc_side
+                    for j in range(max(0, len(bars) - 4), len(bars))))
+    return diag
+
+
+def evaluate_ibnu_signal(bars: list[Candle], bid: float, ask: float,
+                         spread_usd: float,
+                         cfg: StrategyConfig | None = None) -> Signal | None:
+    """Chief: Fractal swing (EMA200 filter) first, then SMC sniper
+    confluence3. ATR14 exits, NO TP offset (tournament grid had none
+    for these scouts)."""
+    cfg = cfg or StrategyConfig()
+    if len(bars) < 261 or spread_usd > cfg.max_spread_usd:
+        return None
+    diag = ibnu_diagnostics(bars, cfg)
+    atr = diag["atr14"]
+    if atr <= 0:
+        return None
+    if diag["fractal_side"] and diag["ema200_ok"]:
+        side, scout, reason = diag["fractal_side"], "fractal", \
+            "fractal-swing-flip+ema200"
+        risk = 2.5 * atr; tp_dist = 5.0 * risk; ts = 0; lock = False
+        level = diag["ema200"]
+    elif diag["smc_side"] and diag["confluence"]:
+        side, scout = diag["smc_side"], "smc"
+        reason = "smc-choch+confluence:" + ",".join(diag["confluence"])
+        risk = 2.5 * atr; tp_dist = 4.0 * risk; ts = 48; lock = True
+        level = bars[-1].close
+    else:
+        return None
+    entry = ask if side == 1 else bid
+    return Signal(side="buy" if side == 1 else "sell", entry_price=entry,
+                  sl=entry - risk * side, tp=entry + tp_dist * side,
+                  risk=risk, level=level, sweep_depth=0.0, vwap=0.0,
+                  atr=atr, scout=scout, reason=reason, time_stop_bars=ts,
+                  step_lock=lock, atr_period=14, tp_offset_usd=0.0)
